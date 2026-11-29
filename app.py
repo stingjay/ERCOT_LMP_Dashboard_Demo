@@ -382,6 +382,143 @@ def page_nzh():
         st.dataframe(nzh, width="stretch", hide_index=True)
 
 
+def _legend_top(fig, title_margin: int = 80):
+    fig.update_layout(legend_title=None, legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0), margin=dict(t=title_margin))
+    return fig
+
+
+def _basis_section(selected: list[str], start: dt.datetime, end: dt.datetime):
+    """Basis by month and hour, negative-price hours and a price duration curve (hourly data)."""
+    st.markdown("### Basis analysis")
+    st.caption("Basis = bus LMP minus a reference hub or load zone price. Negative basis means the bus sells below the reference.")
+
+    spp_dir = ds.spp_directory()
+    ref_dir = spp_dir[spp_dir["SettlementPointType"].isin(["HU", "LZ"])]
+    if ref_dir.empty:
+        st.info("No hub or load zone prices in this snapshot to compare against.")
+        return
+    ref_labels = {_pair_to_label(n, t): (n, t) for n, t in zip(ref_dir["SettlementPointName"], ref_dir["SettlementPointType"])}
+
+    # Default reference: the first bus's hub, else its load zone, else the first hub listed.
+    mapping = ds.overlay_points_for_buses((selected[0],))
+    default_ref = None
+    for col, ptype in (("HubPointName", "HU"), ("LoadZonePointName", "LZ")):
+        names = _extract_overlay_names(mapping, col)
+        if names and _pair_to_label(names[0], ptype) in ref_labels:
+            default_ref = _pair_to_label(names[0], ptype)
+            break
+    options = sorted(ref_labels)
+    default_ref = default_ref or next((o for o in options if o.endswith("(HU)")), options[0])
+
+    c1, c2 = st.columns([1, 1])
+    ref_label = c1.selectbox("Compare against", options, index=options.index(default_ref), key=f"basis_ref_{selected[0]}",
+                             help="Defaults to the first selected bus's hub, or its load zone if it has no hub.")
+    full = c2.toggle("Use the full snapshot (hourly)", value=True, key="basis_full",
+                     help="Off: use the date range picked at the top of the page.")
+    if full:
+        b_start, b_end = ds.bus_range()
+        a_start, a_end = dt.datetime.combine(b_start, dt.time.min), dt.datetime.combine(b_end, dt.time.max)
+    else:
+        a_start, a_end = start, end
+
+    ref_name, ref_type = ref_labels[ref_label]
+    bus_h = ds.bus_series(selected, a_start, a_end, "HOUR")
+    ref_h = ds.spp_series([(ref_name, ref_type)], a_start, a_end, "HOUR")
+    if bus_h.empty or ref_h.empty:
+        st.info("Not enough overlapping hourly data for this comparison.")
+        return
+
+    key = ["IntervalStart", "RepeatedHourFlag"]
+    ref_h = ref_h.assign(RepeatedHourFlag=ref_h["RepeatedHourFlag"].astype("string").fillna("N"))
+    bus_h = bus_h.assign(RepeatedHourFlag=bus_h["RepeatedHourFlag"].astype("string").fillna("N"))
+    merged = bus_h.merge(ref_h[key + ["Price"]], on=key, how="inner")
+    merged["Basis"] = merged["LMP"] - merged["Price"]
+    merged["Month"] = merged["IntervalStart"].dt.to_period("M").dt.to_timestamp()
+    merged["HE"] = merged["IntervalStart"].dt.hour + 1
+    span = f"{merged['IntervalStart'].min():%b %d, %Y} to {merged['IntervalStart'].max():%b %d, %Y}"
+    st.caption(f"{int(merged.groupby('BusName').size().max()):,} matched hours per bus · {span} · reference {ref_label}")
+
+    t_month, t_hour, t_neg, t_pdc = st.tabs(["By month", "By hour of day", "Negative prices", "Price duration curve"])
+
+    with t_month:
+        monthly = merged.groupby(["Month", "BusName"], as_index=False)["Basis"].mean()
+        fig = px.bar(monthly, x="Month", y="Basis", color="BusName", barmode="group",
+                     title=f"Average monthly basis vs {ref_name}", color_discrete_sequence=HUB_COLORS)
+        fig.update_traces(hovertemplate="%{x|%b %Y}: %{y:$,.2f}<extra>%{fullData.name}</extra>")
+        fig.add_hline(y=0, line_width=1, line_color="#888")
+        fig.update_layout(yaxis_title="Basis ($/MWh)", xaxis_title=None, xaxis=dict(dtick="M1", tickformat="%b"))
+        st.plotly_chart(_legend_top(fig), width="stretch")
+        worst = monthly.loc[monthly.groupby("BusName")["Basis"].idxmin()]
+        st.caption("Weakest month: " + " · ".join(f"{r.BusName} {r.Month:%b} ({_money(r.Basis)})" for r in worst.itertuples()))
+
+    with t_hour:
+        hourly = merged.groupby(["HE", "BusName"], as_index=False)["Basis"].mean()
+        fig = px.line(hourly, x="HE", y="Basis", color="BusName", markers=True,
+                      title=f"Average basis by hour ending vs {ref_name}", color_discrete_sequence=HUB_COLORS)
+        fig.update_traces(hovertemplate="HE %{x}: %{y:$,.2f}<extra>%{fullData.name}</extra>")
+        fig.add_hline(y=0, line_width=1, line_color="#888")
+        fig.update_layout(yaxis_title="Basis ($/MWh)", xaxis_title="Hour ending", xaxis=dict(dtick=2))
+        st.plotly_chart(_legend_top(fig), width="stretch")
+
+        first = selected[0]
+        heat = (merged[merged["BusName"] == first]
+                .assign(MonthLabel=lambda d: d["IntervalStart"].dt.strftime("%b"), MonthNum=lambda d: d["IntervalStart"].dt.month)
+                .groupby(["MonthNum", "MonthLabel", "HE"], as_index=False)["Basis"].mean())
+        if heat["MonthNum"].nunique() > 1:
+            grid = heat.pivot_table(index=["MonthNum", "MonthLabel"], columns="HE", values="Basis").sort_index()
+            lim = float(max(abs(grid.min().min()), abs(grid.max().max()), 1))
+            fig = px.imshow(grid.values, x=[str(h) for h in grid.columns], y=[m for _, m in grid.index],
+                            color_continuous_scale="RdBu", zmin=-lim, zmax=lim, aspect="auto",
+                            labels=dict(x="Hour ending", y="", color="$/MWh"),
+                            title=f"{first}: average basis by month and hour (red = below {ref_name})")
+            fig.update_traces(hovertemplate="%{y}, HE %{x}: %{z:$,.2f}<extra></extra>")
+            st.plotly_chart(fig, width="stretch")
+
+    with t_neg:
+        series = [(b, g["LMP"]) for b, g in merged.groupby("BusName")] + [(ref_label, ref_h.loc[ref_h["IntervalStart"].between(a_start, a_end), "Price"])]
+        rows = []
+        for name, s in series:
+            s = s.dropna()
+            rows.append({"Series": name, "Hours": len(s), "Negative hours": int((s < 0).sum()),
+                         "% of hours negative": round(100 * (s < 0).mean(), 1),
+                         "Hours below -$25": int((s < -25).sum()), "Lowest ($/MWh)": round(float(s.min()), 2),
+                         "Average when negative ($/MWh)": round(float(s[s < 0].mean()), 2) if (s < 0).any() else None})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        neg_m = (merged.assign(Neg=merged["LMP"] < 0).groupby(["Month", "BusName"], as_index=False)["Neg"].sum())
+        fig = px.bar(neg_m, x="Month", y="Neg", color="BusName", barmode="group", title="Negative-price hours by month",
+                     color_discrete_sequence=HUB_COLORS)
+        fig.update_traces(hovertemplate="%{x|%b %Y}: %{y} hours<extra>%{fullData.name}</extra>")
+        fig.update_layout(yaxis_title="Hours", xaxis_title=None, xaxis=dict(dtick="M1", tickformat="%b"))
+        st.plotly_chart(_legend_top(fig), width="stretch")
+        st.caption("Negative prices usually mean more generation than the grid can move out of the area, so projects there may be curtailed or paid little.")
+
+    with t_pdc:
+        curves, values = [], []
+        for name, s in series:
+            s = s.dropna().sort_values(ascending=False).reset_index(drop=True)
+            if s.empty:
+                continue
+            values.append(s)
+            curves.append(pd.DataFrame({"Percent of hours": (s.index + 1) / len(s) * 100, "Price": s.values, "Series": name}))
+        pdc = pd.concat(curves, ignore_index=True)
+        allv = pd.concat(values)
+        lo, hi = float(allv.quantile(0.005)), float(allv.quantile(0.99))
+        fig = px.line(pdc, x="Percent of hours", y="Price", color="Series", title="Price duration curve (hourly)",
+                      color_discrete_sequence=HUB_COLORS)
+        fig.update_traces(hovertemplate="%{x:.1f}% of hours at or above %{y:$,.2f}<extra>%{fullData.name}</extra>", line_width=2)
+        fig.add_hline(y=0, line_width=1, line_color="#888")
+        pad = (hi - lo) * 0.05
+        fig.update_layout(yaxis_title="$/MWh", xaxis_title="Percent of hours (highest price first)", yaxis=dict(range=[lo - pad, hi + pad]))
+        st.plotly_chart(_legend_top(fig), width="stretch")
+        st.caption("Zoomed to the middle 98.5% of prices so the shape is readable. Double-click the chart to see the extremes.")
+
+    out = merged[["IntervalStart", "RepeatedHourFlag", "BusName", "LMP", "Price", "Basis"]].rename(
+        columns={"IntervalStart": "Interval start", "RepeatedHourFlag": "Repeated hour", "BusName": "Bus",
+                 "LMP": "Bus LMP", "Price": f"{ref_name} price"}).round({"Bus LMP": 2, f"{ref_name} price": 2, "Basis": 2})
+    st.download_button("Download hourly basis data (CSV)", data=out.to_csv(index=False).encode("utf-8"),
+                       file_name=f"basis_hourly_vs_{ref_name}.csv", mime="text/csv", key="dl_basis")
+
+
 def page_bus():
     st.subheader("Explore by bus")
     interval = INTERVAL_CODES[st.columns([1, 2])[0].selectbox("Interval", INTERVAL_OPTIONS, key="bus_interval")]
@@ -448,6 +585,9 @@ def page_bus():
     st.markdown("**Summary**")
     st.dataframe(pd.concat([_summary(bus_df, "LMP", bus_lbl), _summary(spp, "Price", spp_lbl), _summary(nzh, "LMP", nzh_lbl)]),
                  width="stretch", hide_index=True)
+    st.divider()
+    _basis_section(selected, start, end)
+    st.divider()
     long_df = _export([(bus_df, "LMP", bus_lbl, "Bus LMP"), (spp, "Price", spp_lbl, "SPP"), (nzh, "LMP", nzh_lbl, "LMP")])
     long_df = long_df.sort_values(["IntervalStart", "SeriesType", "Series"]) if not long_df.empty else long_df
     _data_section(long_df, interval, f"bus_lmp_{interval.lower()}_{sd}_{ed}")

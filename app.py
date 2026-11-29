@@ -53,7 +53,7 @@ def _password_gate() -> None:
     st.stop()
 
 
-# ---- helpers (carried over from the internal app) -------------------------------------
+# ---- helpers ------------------------------------------------------------------------
 def _fmt_value(v) -> str:
     if v is None or (not isinstance(v, str) and pd.isna(v)):
         return ""
@@ -467,7 +467,7 @@ def main():
     brand = _setting("APP_BRAND")
     st.caption(brand or "Real-time ERCOT settlement point and locational marginal prices")
     if not ds.data_available():
-        st.error("No data snapshot found. Run export_snapshot.py to create the data folder.")
+        st.error("No data snapshot found in the data folder.")
         st.stop()
     with st.sidebar:
         page = st.radio("Page", list(PAGES), key="nav_page")

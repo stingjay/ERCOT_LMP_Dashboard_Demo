@@ -1,59 +1,48 @@
-# ERCOT Pricing Explorer (public demo)
+# ERCOT Pricing Explorer
 
-A version of the internal ERCOT LMP dashboard that you can share outside the company:
+An interactive Streamlit dashboard for exploring real-time prices in the ERCOT (Texas) wholesale electricity market.
 
-- **No database connection.** It reads a Parquet snapshot in `data/`.
-- **No projects, project names, bus groupings or Admin tools.**
-- **Only public ERCOT market data:** SPP and LMP at hubs and load zones, plus bus LMP for an automatically chosen spread of buses.
-- **Error details are hidden** from viewers (`.streamlit/config.toml`).
-- **Date ranges are capped** at 93 days for 15-minute data and 366 days for hourly.
-- **Optional access code** (`DEMO_PASSWORD`).
+- **Overview:** hub price averages, daily price trends, the average price by hour of the day, and the West–North hub spread
+- **Settlement Point Prices (SPP):** compare hubs and load zones at 15-minute or hourly resolution
+- **LMP at Hubs & Zones:** locational marginal prices at ERCOT trading hubs and load zones
+- **Explore by Bus:** bus-level LMP compared with the bus's load zone and hub, including average basis
+- CSV download of every view
 
-## 1. Make the snapshot (once, connected to the office network or VPN)
+## Data
 
-The export script is in the internal app folder (`C:\dev\ercot_app\export_snapshot.py`), not in this folder. That keeps the internal server and database names out of this repo.
+The app runs on a fixed snapshot of **ERCOT public market data for calendar year 2025**, stored as Parquet files in `data/`:
 
-```bat
-cd C:\dev\ercot_app
-.venv\Scripts\activate
-pip install pyarrow
-python export_snapshot.py --start 2025-01-01 --end 2025-12-31 --out C:\dev\ercot_explorer_public\data
-```
+| File | Contents |
+|---|---|
+| `spp.parquet` | Real-time settlement point prices, hubs and load zones, 15-min and hourly |
+| `lmp_nzh.parquet` | Real-time LMP at hubs and load zones, 15-min and hourly |
+| `lmp_bus.parquet` | Real-time LMP for a sample of 345 kV buses across four load zones |
+| `bus_directory.parquet`, `bus_overlay.parquet` | Bus metadata and each bus's load zone and hub |
+| `dir_*.parquet`, `manifest.json` | Point lists and snapshot dates |
 
-All three datasets use the same window. Without `--start/--end`, the script uses the last 365 days that every dataset covers. Defaults: all hubs and load zones, 4 high-voltage buses per load zone, and project buses excluded. The script prints a WARNING if any dataset has gaps in the window. Run `python export_snapshot.py --help` to see options such as `--buses-per-zone 3` or `--buses-file extra_buses.txt`.
+Times are ERCOT market time (Central). Repeated-hour flags mark the extra hour when daylight saving time ends.
 
-Expect roughly 15–40 MB of files and a few minutes of runtime. **Before you publish, look over the bus list** (`data/bus_directory.parquet`) to make sure nothing in it points to a project.
+Source: [ERCOT](https://www.ercot.com) public market reports. This project isn't affiliated with or endorsed by ERCOT. The data is provided as is, for information only. It isn't investment, trading or legal advice.
 
-## 2. Run it locally (your laptop at the meeting)
+## Run locally
 
-```bat
-cd C:\dev\ercot_explorer_public
+```bash
 python -m venv .venv
-.venv\Scripts\activate
+.venv\Scripts\activate        # Windows
+# source .venv/bin/activate   # macOS / Linux
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-It runs fully offline once the data folder exists, so you don't need the VPN or venue Wi-Fi.
+## Optional settings
 
-## 3. Deploy to Streamlit Community Cloud (optional link to share)
+Set these as environment variables or in `.streamlit/secrets.toml` (that file is git-ignored):
 
-1. Push `C:\dev\ercot_explorer_public` to a **new private** GitHub repo, `data/` included.
-2. At share.streamlit.io, create an app from that repo with main file `app.py`.
-3. Under **Advanced settings → Secrets**, add:
-   ```toml
-   DEMO_PASSWORD = "pick-something"
-   APP_BRAND = "by Conover Projects"
-   ```
-4. Share the URL and the access code.
-
-Note: a Community Cloud app set to *private* makes every viewer sign in with a Google or email login, and invites can be unreliable. For an outside client, leaving the app public and turning on the access code is usually smoother.
-
-## Files
-
-| File | Purpose |
+| Setting | Effect |
 |---|---|
-| `app.py` | Streamlit app (Overview, SPP, LMP at hubs & zones, Explore by bus, About) |
-| `data_store.py` | Reads and filters the Parquet snapshot |
-| `data/` | Snapshot created by `export_snapshot.py` |
-| `.streamlit/config.toml` | Hides error details; theme |
+| `DEMO_PASSWORD` | Viewers must enter this access code before the app loads |
+| `APP_BRAND` | Text shown under the title |
+
+## Built with
+
+Python, Streamlit, pandas, Plotly and PyArrow.

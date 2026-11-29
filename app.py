@@ -207,6 +207,35 @@ def _download(df: pd.DataFrame, name: str):
     st.download_button("Download CSV", data=df.to_csv(index=False).encode("utf-8"), file_name=name, mime="text/csv")
 
 
+def _wide(long_df: pd.DataFrame) -> pd.DataFrame:
+    """One row per interval, one column per series ($/MWh)."""
+    if long_df.empty:
+        return pd.DataFrame(columns=["Interval start", "Repeated hour"])
+    keyed = long_df.assign(RepeatedHourFlag=long_df["RepeatedHourFlag"].astype("string").fillna("N"))
+    wide = keyed.pivot_table(index=["IntervalStart", "RepeatedHourFlag"], columns="Series", values="Value", aggfunc="mean", observed=True)
+    order = list(dict.fromkeys(long_df["Series"]))  # keep bus columns first, then overlays
+    wide = wide[[c for c in order if c in wide.columns]].round(2).reset_index().sort_values(["IntervalStart", "RepeatedHourFlag"])
+    wide.columns.name = None
+    return wide.rename(columns={"IntervalStart": "Interval start", "RepeatedHourFlag": "Repeated hour"})
+
+
+def _data_section(long_df: pd.DataFrame, interval: str, file_stem: str):
+    label = "Hourly" if interval == "HOUR" else "15-minute"
+    wide = _wide(long_df)
+    st.markdown(f"**{label} data** · {len(wide):,} intervals · $/MWh")
+    st.dataframe(
+        wide, width="stretch", hide_index=True, height=360,
+        column_config={"Interval start": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")},
+    )
+    c1, c2 = st.columns(2)
+    c1.download_button(f"Download {label.lower()} data (CSV)", data=wide.to_csv(index=False).encode("utf-8"),
+                       file_name=f"{file_stem}.csv", mime="text/csv", key=f"dl_wide_{file_stem}",
+                       help="One row per interval, one column per series. Opens neatly in Excel.")
+    c2.download_button("Download in long format (CSV)", data=long_df.to_csv(index=False).encode("utf-8"),
+                       file_name=f"{file_stem}_long.csv", mime="text/csv", key=f"dl_long_{file_stem}",
+                       help="One row per interval per series. Better for pivot tables and databases.")
+
+
 def _point_picker(directory: pd.DataFrame, key: str, default_types: tuple[str, ...] = ("HU",), default_names: tuple[str, ...] = ()) -> list[tuple[str, str]]:
     if directory.empty:
         st.warning("No settlement points are in this snapshot.")
@@ -419,8 +448,9 @@ def page_bus():
     st.markdown("**Summary**")
     st.dataframe(pd.concat([_summary(bus_df, "LMP", bus_lbl), _summary(spp, "Price", spp_lbl), _summary(nzh, "LMP", nzh_lbl)]),
                  width="stretch", hide_index=True)
-    _download(_export([(bus_df, "LMP", bus_lbl, "Bus LMP"), (spp, "Price", spp_lbl, "SPP"), (nzh, "LMP", nzh_lbl, "LMP")]),
-              f"bus_lmp_{interval.lower()}_{sd}_{ed}.csv")
+    long_df = _export([(bus_df, "LMP", bus_lbl, "Bus LMP"), (spp, "Price", spp_lbl, "SPP"), (nzh, "LMP", nzh_lbl, "LMP")])
+    long_df = long_df.sort_values(["IntervalStart", "SeriesType", "Series"]) if not long_df.empty else long_df
+    _data_section(long_df, interval, f"bus_lmp_{interval.lower()}_{sd}_{ed}")
 
     with st.sidebar.expander("Selected bus details", expanded=False):
         meta = buses[buses["ELECTRICAL_BUS"].isin(selected)][["ELECTRICAL_BUS", "SETTLEMENT_LOAD_ZONE", "SUBSTATION", "VOLTAGE_LEVEL", "NODE_NAME", "PSSE_BUS_NUMBER"]]
